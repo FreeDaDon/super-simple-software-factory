@@ -16,13 +16,14 @@ defaults:
   tools: [Read, Grep, Glob, Bash, Edit, Write]
   protected_files: [adws/adw_modules/, adws/adw_sssf_config/, "adws/adw_*.py", adws/conftest.py,
                     .claude/, .github/, .env, "**/.env", .env.*, "**/.env.*"]
-  grader_files: ["**/test_*.py", "**/*_test.py", "**/conftest.py", "**/tests/**", ...]
+  grader_files: ["**/test_*.py", "**/*_test.py", "**/tests/**", ...]
+  grader_config: ["**/conftest.py", "**/pyproject.toml", "**/package.json", ...]
   data_dir: adws/adw_data
   worktree_dir: ../.sssf-worktrees
   sandbox:
     enabled: true
     home_readonly: [.local, .bun, .cargo, .rustup, go, .nvm, .pyenv, .deno, .gitconfig]
-    home_writable: [.claude, .claude.json, .cache, .npm]
+    home_writable: []
   agent_idle_timeout_seconds: 900
   agent_max_seconds: 3600
   max_run_cost_usd: 25
@@ -30,7 +31,6 @@ defaults:
 
 observability:
   db: adws/adw_data/sssf.db
-  poll_ms: 500
 
 agents:
   - name: planner
@@ -58,12 +58,13 @@ agents:
 | `setting_sources` | string | Which Claude Code settings layers an agent loads: any of `user`, `project`, `local`, comma-separated. Default `""`: none — no personal hooks, plugins or memory, and no project hooks or permission rules from the run's worktree. The repo's `CLAUDE.md` is still given to every agent, read from the run's baseline commit. See [Settings layers](#settings-layers). |
 | `tools` | list[string] | Roster-wide tool allowlist. Every agent that omits its own `tools` inherits this. Unset = `Read, Edit, Write, Bash, Grep, Glob`. |
 | `protected_files` | list[string] | Paths **no** agent may modify unless it names them in its own `writes`. Default: `adws/adw_modules/`, `adws/adw_sssf_config/`, `adws/adw_*.py`, `adws/conftest.py`, `.claude/`, `.github/`, `.env`, `**/.env`, `.env.*`, `**/.env.*` — an agent must not be able to edit the machinery that decides whether its work passed, the CI or Claude Code settings around it, or credentials. |
-| `grader_files` | list[string] | Tests and the config that decides how they run (`**/test_*.py`, `**/*_test.py`, `**/conftest.py`, `**/tests/**`, `**/test/**`, `**/__tests__/**`, `**/*.test.*`, `**/*.spec.*`, `**/*_test.go`, plus `pyproject.toml`, `setup.cfg`, `pytest.ini`, `tox.ini`, `package.json`, `bunfig.toml`, `vitest.config.*`, `jest.config.*`, `justfile`, `Makefile`, `Cargo.toml`, `go.mod` at any depth). A matching file that existed at the run's baseline may be modified only if the plan declared it in `may_modify`, and may never be deleted. New ones are always allowed. See [The grader lock](#the-grader-lock). |
+| `grader_files` | list[string] | Tests (`**/test_*.py`, `**/*_test.py`, `**/tests/**`, `**/test/**`, `**/__tests__/**`, `**/*.test.*`, `**/*.spec.*`, `**/*_test.go`). A matching file that existed at the run's baseline may be modified only if the plan declared it in `may_modify`, and may never be deleted. New ones are always allowed. See [The grader lock](#the-grader-lock). |
+| `grader_config` | list[string] | The config that decides how tests run (`conftest.py`, `pyproject.toml`, `setup.cfg`, `pytest.ini`, `tox.ini`, `package.json`, `bunfig.toml`, `vitest.config.*`, `jest.config.*`, `justfile`, `Makefile`, `Cargo.toml`, `go.mod` at any depth). Same rules as `grader_files`, and creating one also needs the plan's declaration: one new `conftest.py` can skip or pass the whole suite. |
 | `data_dir` | path | Runtime home, in the operator's checkout. Sessions land at `{data_dir}/sessions/{adw_id}/{agent_name}/`; each run's pinned state (baseline commit, `may_modify`, paths touched) at `{data_dir}/runs/{adw_id}.json`. Default `adws/adw_data`. |
 | `worktree_dir` | path | Where each run's git worktree is created, relative to the checkout: `{worktree_dir}/<repo>-<adw_id>`, branch `sssf/<adw_id>`. Default `../.sssf-worktrees` — outside the checkout, so your own test runs never collect a run's copy. See [Isolation](#isolation-worktree-and-sandbox). |
 | `sandbox.enabled` | bool | Wrap every agent and every quality command in bubblewrap. Default `true`. Linux only; elsewhere, or without `bwrap`, it warns and runs unsandboxed. |
 | `sandbox.home_readonly` | list[string] | `$HOME` entries mapped back, read-only, into the box's empty `$HOME`. Default `.local, .bun, .cargo, .rustup, go, .nvm, .pyenv, .deno, .gitconfig` — toolchains, not credentials. |
-| `sandbox.home_writable` | list[string] | `$HOME` entries mapped back writable. Default `.claude, .claude.json, .cache, .npm` — `claude` keeps its login and session files in the first two. |
+| `sandbox.home_writable` | list[string] | `$HOME` entries mapped back writable. Default none. Each entry is shared with your own unboxed tools, so it is a way out of the box: a hook written into `~/.claude/settings.json`, a package poisoned in `~/.cache/uv`. Without them caches live and die in the box's own `$HOME`. `claude` does not need `~/.claude`: sandboxed agents get a per-run config dir. |
 | `agent_idle_timeout_seconds` | int | Watchdog: a `claude` process with no stream output this long is killed and its phase fails. Default `900`. |
 | `agent_max_seconds` | int | Watchdog: a `claude` process running longer than this in total is killed. Default `3600`. |
 | `max_run_cost_usd` | number | Cap for one run (a joined run continues the session's spend), in list-price-equivalent USD; on a subscription it measures usage, nothing is charged. What remains is passed to every send as `--max-budget-usd` (the CLI checks it between turns), and checked between sends. Default `25`. |
@@ -74,7 +75,6 @@ agents:
 | Field | Type | Meaning |
 |---|---|---|
 | `db` | path | SQLite trace db. `tracer.py` writes it directly; the visualizer polls it. Default `adws/adw_data/sssf.db`. |
-| `poll_ms` | int | Visualizer live-poll cadence in ms. History uses the same queries, lazy-paged. Default `500`. |
 
 ### `agents[]`
 
@@ -205,19 +205,20 @@ Narrow by role, not by reflex. Anything that must produce a `context_handoff/` a
 
 ### The grader lock
 
-`writes` says where an agent may write; `grader_files` says which existing files no agent may quietly rewrite to make a red suite green. A path matching `grader_files` that existed at the run's baseline commit is checked for every agent, whatever its `writes`:
+`writes` says where an agent may write; `grader_files` and `grader_config` say which files no agent may quietly rewrite to make a red suite green. Every agent is checked, whatever its `writes`:
 
-- deleted → breach, restored;
-- modified, and not in the run's `may_modify` list → breach, restored;
-- new since the baseline → allowed. Adding tests is what a builder should do.
+- an existing test or test config deleted → breach, restored;
+- an existing one modified, and not in the run's `may_modify` list → breach, restored;
+- a new test (`grader_files`) → allowed. Adding tests is what a builder should do;
+- new test config (`grader_config`), not in `may_modify` → breach, deleted. A new `conftest.py` or `pytest.ini` can deselect, skip or pass the whole suite.
 
-`may_modify` comes from the plan: `PlanOutput.may_modify` is a list of `{path, reason}`, exact repo-relative paths, no globs, declared before any code exists. The ADW pins it with `run.declare_grader_edits(plan)` right after the plan phase, into `{data_dir}/runs/{adw_id}.json`, which no agent can write. A chain with no planner has an empty list: every existing test is locked. Because `package.json`, `pyproject.toml` and similar are in the default list, a build that needs a new dependency also needs the plan to declare that file. The lock applies only to an isolated run (one with a baseline commit).
+`may_modify` comes from the plan: `PlanOutput.may_modify` is a list of `{path, reason}`, exact repo-relative paths, no globs, declared before any code exists. The ADW pins it with `run.declare_grader_edits(plan)` right after the plan phase, into `{data_dir}/runs/{adw_id}.json`, which no agent can write. A chain with no planner has an empty list: every existing test is locked. Because `package.json`, `pyproject.toml` and similar are in the default `grader_config`, a build that needs a new dependency also needs the plan to declare that file. The lock applies only to an isolated run (one with a baseline commit).
 
 ## Isolation: worktree and sandbox
 
 **One worktree per run.** `session.ensure` creates `{worktree_dir}/<repo>-<adw_id>` on a new branch `sssf/<adw_id>`, cut from the checkout's HEAD, and the ADW `chdir`s into it. Config paths, prompts, the trace db and session dirs are made absolute first, so they stay in the operator's checkout. The operator's uncommitted work is never part of a run (the run prints a note when there is some), two runs never share a `git status`, and nothing merges into the base branch: a finished run prints `review`, `merge`, and `discard` commands. A joined run (`--adw-id`) reuses the worktree and the state pinned in `{data_dir}/runs/{adw_id}.json`. Without a git repo or a first commit there is nothing to branch from, and the run works in place.
 
-**The sandbox.** `adw_modules/sandbox.py` wraps every agent's `claude` process, every quality command, and every `tests_pass` gate in bubblewrap: the filesystem is read-only, `$HOME` is an empty tmpfs with only `sandbox.home_readonly` / `home_writable` mapped back, the operator's checkout is hidden (its `.git` stays readable), `/tmp` and the PID namespace are private. Writable: the worktree and the run's session dir. Network stays on. MCP config files named in `harness_engineering` are mapped in read-only. If a toolchain your tests need lives under `$HOME` and is missing inside the box, add its directory to `home_readonly`.
+**The sandbox.** `adw_modules/sandbox.py` wraps every agent's `claude` process, every quality command, and every `tests_pass` gate in bubblewrap: the filesystem is read-only, `$HOME` is an empty tmpfs with only `sandbox.home_readonly` / `home_writable` mapped back, the operator's checkout is hidden (its `.git` stays readable), `/tmp` and the PID namespace are private, and there is no controlling terminal. Writable: the worktree, the run's `context_handoff/`, and the run's own Claude config dir (`{data_dir}/runs/{adw_id}-claude/`), which holds only `claudeAiOauth` copied from your credentials (nothing when `CLAUDE_CODE_OAUTH_TOKEN` is set): agents never see `~/.claude`, its transcripts, its hooks, or MCP connector tokens stored beside the login. The rest of the session dir (prompts, raw output, envelopes, `events.jsonl`) is invisible inside, because the harness writes it outside the box; what the harness writes into `context_handoff/` refuses symlinks. Your `.git` and the worktree's `.git` pointer are mounted read-only, so an agent cannot redirect the harness's own `git` to a config it wrote. Agents get your environment minus every credential-looking variable (only `CLAUDE_CODE_OAUTH_TOKEN` is kept; `SSSF_ALLOW_API_KEY=1` passes everything). Network stays on. MCP config files named in `harness_engineering` are mapped in read-only. If a toolchain your tests need lives under `$HOME` and is missing inside the box, add its directory to `home_readonly`.
 
 ### MCP tools must be named explicitly
 

@@ -21,7 +21,7 @@ byte, and rolling a path back restores precisely what was there — including
 uncommitted work an agent reverted with `git checkout`. Appearing,
 disappearing, and changing all count.
 
-Three more holes are closed here:
+Four more holes are closed here:
 
   * HEAD is pinned per call. Only the harness commits; an agent that runs
     `git commit` would otherwise make its edits vanish from the diff. A moved
@@ -31,7 +31,12 @@ Three more holes are closed here:
     on their own (`WATCHED_IGNORED`) and judged against `protected_files`.
   * The grader: a test or test-config file that existed at the run's baseline
     may be modified only if the plan declared it (`PlanOutput.may_modify`),
-    and may never be deleted. New tests are always fine.
+    and may never be deleted. New tests are always fine; new test CONFIG
+    (`grader_config`: a conftest.py, a pytest.ini) needs the same declaration,
+    because one file there can skip or pass the whole suite.
+  * Nested git repositories are deleted before anything else runs git: an
+    empty one makes `git add -A` fail (and with it the snapshot), and a
+    committed one would have the harness run its config on the host.
 
 A breach is NOT a gate violation. Gates are for work an agent can be asked to
 redo; a breach cannot be corrected by re-prompting, because the write already
@@ -39,7 +44,8 @@ happened. It aborts the phase and names every offending path.
 
 Keys that drive it, all in sssf.config.yaml:
     defaults.protected_files   paths no agent may touch unless it names them itself
-    defaults.grader_files      tests and test config, locked unless the plan declares them
+    defaults.grader_files      existing tests, locked unless the plan declares them
+    defaults.grader_config     test config, existing or new, locked unless the plan declares it
     agents[].writes            None = unrestricted · [] = read-only · [...] = only these
 """
 
@@ -47,6 +53,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
@@ -90,8 +97,24 @@ def _working_tree(cwd) -> str:
         if index.exists():
             scratch.write_bytes(index.read_bytes())
         env = {**os.environ, "GIT_INDEX_FILE": str(scratch)}
-        subprocess.run(["git", "add", "-A"], cwd=cwd, env=env, capture_output=True)
+        added = subprocess.run(["git", "add", "-A"], cwd=cwd, env=env, capture_output=True, text=True)
+        if added.returncode != 0:
+            # A half-written snapshot would hide every change after the failure.
+            raise RuntimeError(f"permission snapshot failed: git add -A: {added.stderr.strip()}")
         return _git(["write-tree"], cwd, env=env).strip()
+
+
+def _nested_repos(cwd) -> list[str]:
+    """Untracked directories git sees as repositories of their own.
+
+    An agent that makes one (`git init x`, or a `.git` file pointing anywhere)
+    breaks the harness two ways: `git add -A` aborts on an empty one, and once
+    one is committed, `git status` runs its config (core.fsmonitor, filters)
+    on the host, outside the sandbox. git lists them with a trailing slash.
+    """
+    return [line.rstrip("/") for line in
+            _git(["ls-files", "--others", "--exclude-standard"], cwd).splitlines()
+            if line.endswith("/")]
 
 
 def snapshot(run, head: str | None = None) -> Snapshot:
@@ -181,21 +204,20 @@ def permitted(path: str, agent: AgentConfig, cfg: SSSFConfig, root=None) -> bool
     return agent.writes is None          # None = unrestricted, [] = no repo writes
 
 
-def is_grader(path: str, cfg: SSSFConfig) -> bool:
-    return any(_matches(path, p) for p in cfg.defaults.grader_files)
-
-
 def grader_violation(run, path: str) -> str:
     """Why changing this grader file is not allowed, or "" when it is."""
-    ws = run.workspace
-    if not (ws.baseline and is_grader(path, run.cfg)
-            and _git_ok(["cat-file", "-e", f"{ws.baseline}:{path}"], run.repo_root)):
-        return ""                        # not a grader file, or new since the baseline
-    if not (Path(run.repo_root) / path).exists():
+    ws, defaults = run.workspace, run.cfg.defaults
+    config = any(_matches(path, p) for p in defaults.grader_config)
+    if not ws.baseline or not (config or any(_matches(path, p) for p in defaults.grader_files)):
+        return ""
+    existed = _git_ok(["cat-file", "-e", f"{ws.baseline}:{path}"], run.repo_root)
+    if not existed and not config:
+        return ""                        # a new test
+    if existed and not (Path(run.repo_root) / path).exists():
         return "deleted an existing test/grader file"
     if path not in ws.may_modify:
-        return ("modified an existing test/grader file the plan did not declare "
-                "in may_modify")
+        return (f"{'modified an existing test/grader file' if existed else 'created test config'} "
+                f"the plan did not declare in may_modify")
     return ""
 
 
@@ -204,6 +226,7 @@ def _roll_back(run, path: str, before: Snapshot) -> str:
     cwd = run.repo_root
     target = Path(cwd) / path
     if path in before.ignored:
+        target.unlink(missing_ok=True)       # never write through a symlink the agent left
         target.write_bytes(before.ignored[path])
         return "restored"
     if _git_ok(["cat-file", "-e", f"{before.tree}:{path}"], cwd):
@@ -228,6 +251,11 @@ def enforce(run, phase, agent: AgentConfig, before: Snapshot) -> list[str]:
     """
     cwd = run.repo_root
     problems: list[str] = []
+    # Before any git command that could descend into them.
+    for path in _nested_repos(cwd):
+        shutil.rmtree(Path(cwd) / path, ignore_errors=True)
+        problems.append(f"  - {path} — a nested git repository (its config would run outside "
+                        f"the sandbox); deleted")
     head = _git(["rev-parse", "HEAD"], cwd).strip()
     if before.head and head != before.head:
         # Keep the agent's changes in the tree, drop its commits, judge the rest.

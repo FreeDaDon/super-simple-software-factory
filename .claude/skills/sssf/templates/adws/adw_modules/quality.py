@@ -42,7 +42,7 @@ from typing import Callable
 
 from .data_types import (EventRecord, QualityCheckResult, QualityCheckSpec, QualityResult,
                          VerifyOutput)
-from .utils import now_iso, scrubbed_env
+from .utils import now_iso, scrubbed_env, write_contained
 
 # How much of a failing command's output rides back inside the envelope. Enough
 # for a builder to act on without opening the artifact; bounded so a runaway
@@ -57,7 +57,7 @@ def _placeholder(name: str) -> list[str]:
     """A command that fails and says why. Replace every call to this."""
     return ["sh", "-c", f"echo '{PLACEHOLDER} {name}: no {name} command is configured. Edit "
                         f"adws/adw_modules/quality.py and replace _placeholder(\"{name}\") "
-                        f"in {name}() with the real argv.' >&2; exit 1"]
+                        f"in {name}_spec() with the real argv.' >&2; exit 1"]
 
 
 def is_placeholder(spec: QualityCheckSpec) -> bool:
@@ -82,9 +82,7 @@ def require(*names: str) -> None:
 
 def _check_dir(run, name: str) -> Path:
     seq = run.phases[-1].seq if run.phases else 0
-    path = run.context_handoff_dir / "quality" / f"{seq:02d}_{name}"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return run.context_handoff_dir / "quality" / f"{seq:02d}_{name}"
 
 
 def _run(spec: QualityCheckSpec, run) -> QualityCheckResult:
@@ -122,7 +120,8 @@ def _run(spec: QualityCheckSpec, run) -> QualityCheckResult:
         stderr = str(error)
 
     duration = time.monotonic() - clock
-    output_artifact.write_text(
+    write_contained(
+        run.context_handoff_dir, output_artifact,
         f"$ {command}\nexit: {returncode}\nduration_seconds: {duration:.3f}\n"
         f"\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}\n"
     )

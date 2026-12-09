@@ -149,7 +149,7 @@ WAL allows readers during writes. Writers are the tracers of running ADW process
 
 **The UI never receives pushes.** No ingest endpoint, no WebSocket, no backfill or dedup logic.
 
-Live view polls on a rowid cursor every `observability.poll_ms` (default 500):
+Live view polls on a rowid cursor every 500 ms:
 
 ```sql
 SELECT ... FROM events WHERE adw_id = ? AND rowid > ? ORDER BY rowid LIMIT 500;

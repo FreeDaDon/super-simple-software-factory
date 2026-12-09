@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from . import git_helper
 from .data_types import BaseRef, ChangeCapture, ChangeSet, ChangesOutput
+from .utils import write_contained
 
 DIFF_FILENAME = "changes.diff"
 
@@ -70,8 +71,8 @@ def capture(run, params: ChangeCapture) -> ChangeSet:
     # `read` and can open any of them.
     untracked_block = ("\n".join(f"  {f}" for f in untracked) if untracked
                        else "  (none)")
-    diff_path = run.context_handoff_dir / DIFF_FILENAME
-    diff_path.write_text(
+    diff_path = write_contained(
+        run.context_handoff_dir, run.context_handoff_dir / DIFF_FILENAME,
         f"# changes since {base.label} @ {git_helper.short_sha(base.commit)}\n"
         f"# {base.reason}\n"
         f"# +{insertions} -{deletions} across {len(files)} tracked file(s)\n\n"

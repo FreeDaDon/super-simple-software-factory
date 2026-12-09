@@ -4,7 +4,7 @@
 # watch it, and open the trace. Add your own as your chains grow, and see the
 # example branch for the fuller set (orchestrator agents, rosters).
 
-# `.env` reaches every ADW through this, so keys work without exporting them.
+# `.env` reaches every ADW through this, so its settings apply without exporting them.
 set dotenv-load
 set positional-arguments
 
@@ -13,6 +13,8 @@ set positional-arguments
 config := env_var_or_default("SSSF_CONFIG", "adws/adw_sssf_config/sssf.config.yaml")
 db     := "adws/adw_data/sssf.db"
 q      := "uv run adws/sssf.py query"
+# The visualizer ships with the skill: project-scoped, else user-scoped (~/.claude/skills).
+viz    := env_var_or_default("SSSF_VIZ_DIR", if path_exists(".claude/skills/sssf/apps/visualizer") == "true" { ".claude/skills/sssf/apps/visualizer" } else { env_var("HOME") / ".claude/skills/sssf/apps/visualizer" })
 
 # list every recipe
 default:
@@ -95,4 +97,4 @@ worktrees:
 
 # boot the trace UI, http://localhost:4601 (api on :4600, bound to 127.0.0.1)
 obs:
-    cd .claude/skills/sssf/apps/visualizer && bun install && (SSSF_DB={{justfile_directory()}}/{{db}} bun run server/index.ts &) && bunx vite
+    cd {{viz}} && bun install && (SSSF_DB={{justfile_directory()}}/{{db}} bun run server/index.ts &) && bunx vite

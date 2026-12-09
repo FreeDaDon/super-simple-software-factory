@@ -96,3 +96,58 @@ def test_quality_runs_inside_the_box(stamped):
 
 def test_sandbox_off_is_empty():
     assert sandbox.prefix(SandboxConfig(enabled=False), workdir=Path("."), home_root=Path(".")) == []
+
+
+def test_quality_log_is_never_written_through_a_symlink(run, tmp_path):
+    # context_handoff/ is agent-writable; the harness writes there unboxed.
+    outside = tmp_path / "bashrc"
+    outside.write_text("operator file\n")
+    seq = run._seq + 1
+    planted = run.context_handoff_dir / "quality" / f"{seq:02d}_probe"
+    planted.mkdir(parents=True)
+    (planted / "command.log").symlink_to(outside)
+    spec = QualityCheckSpec(name="probe", area="backend", operation="build", argv=["true"])
+    with pytest.raises(PermissionError):
+        with code_phase(run):
+            quality._run(spec, run)
+    assert outside.read_text() == "operator file\n"
+
+
+def test_contained_write_refuses_a_symlinked_directory(tmp_path):
+    from adw_modules.utils import write_contained
+    root, elsewhere = tmp_path / "handoff", tmp_path / "elsewhere"
+    root.mkdir()
+    elsewhere.mkdir()
+    (root / "quality").symlink_to(elsewhere)
+    with pytest.raises(PermissionError):
+        write_contained(root, root / "quality" / "01_test" / "command.log", "x")
+    assert not any(elsewhere.iterdir())
+
+
+@needs_bwrap
+def test_box_pins_git_metadata_and_hides_harness_files(stamped, tmp_path):
+    from adw_modules import permissions
+    cfg = agents.load_config(CONFIG)
+    cfg.defaults.sandbox.enabled = True
+    run = session.ensure(cfg, "qgit0001")
+    marker = tmp_path / "HOST_RAN_AGENT_CODE"
+    pointer = (run.repo_root / ".git").read_text()
+    (run.session_dir / "scout").mkdir()
+    script = (
+        # the worktree's .git pointer, aimed at a repo whose fsmonitor the
+        # harness's next `git add` would run on the host
+        f"git init -q evil && git --git-dir=evil/.git config core.fsmonitor 'touch {marker}; false'; "
+        "printf 'gitdir: %s/evil/.git\\n' \"$PWD\" > .git 2>/dev/null || echo POINTER_PINNED; "
+        f"git --git-dir={stamped}/.git config core.fsmonitor 'touch {marker}' 2>/dev/null || echo GITDIR_PINNED; "
+        f"ln -s ~/.bashrc {run.session_dir}/scout/user.md 2>/dev/null || echo SESSION_SHIELDED; "
+        f"touch {run.context_handoff_dir}/ok.md && echo HANDOFF_WRITABLE; "
+        f"ls {Path.home()}/.claude >/dev/null 2>&1 || echo CLAUDE_HOME_HIDDEN")
+    out = subprocess.run([*run.box(), "sh", "-c", script], cwd=run.repo_root,
+                         capture_output=True, text=True).stdout
+    for word in ("POINTER_PINNED", "GITDIR_PINNED", "SESSION_SHIELDED", "HANDOFF_WRITABLE",
+                 "CLAUDE_HOME_HIDDEN"):
+        assert word in out, out
+    assert (run.repo_root / ".git").read_text() == pointer
+    with pytest.raises(RuntimeError, match="evil"):     # the nested repo stops the snapshot
+        permissions.snapshot(run)
+    assert not marker.exists()
