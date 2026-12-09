@@ -79,6 +79,26 @@ def redact(text: str) -> str:
     return _SECRET_VALUES[-1].sub(lambda m: f"{m.group(1)}{m.group(2)}{REDACTED}", text)
 
 
+def write_contained(root: str | Path, path: str | Path, text: str) -> Path:
+    """Write `path` only if it really lies inside `root`; never through a symlink.
+
+    For what the harness writes into context_handoff/, which agents write too.
+    The harness runs outside the box, so a symlink an agent planted there would
+    otherwise aim this write at any file the operator owns (~/.bashrc). No
+    agent is running when the harness writes here, so check-then-open is safe.
+    """
+    root, path = Path(root).resolve(), Path(path)
+    for check in (path.parent, path):
+        if not check.resolve().is_relative_to(root):
+            raise PermissionError(f"refusing to write {path}: it resolves outside {root}")
+        if check == path.parent:
+            check.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    return path
+
+
 def new_id(length: int = 8) -> str:
     return secrets.token_hex(length // 2)
 

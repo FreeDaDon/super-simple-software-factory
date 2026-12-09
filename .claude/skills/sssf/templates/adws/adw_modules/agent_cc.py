@@ -5,11 +5,13 @@ Each agent call is one non-interactive `claude -p --output-format stream-json
 callback WHILE the agent works. That is what lets the tracer insert tool calls
 into the db live.
 
-Authentication is the operator's Claude subscription (`claude auth login`), not
-an API key. `claude_env()` removes ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN from
-the child's environment, because Claude Code prefers them over the subscription
-login and a key left in `.env` would silently turn a subscription run into a
-metered API run. `SSSF_ALLOW_API_KEY=1` opts back in.
+Authentication is the operator's Claude subscription (`claude auth login`, or
+a `claude setup-token` token in CLAUDE_CODE_OAUTH_TOKEN), not an API key.
+`claude_env()` hands the child no credential-shaped variables, which removes
+ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN too: Claude Code prefers them over the
+subscription login, and a key left in `.env` would silently turn a subscription
+run into a metered API run. `SSSF_ALLOW_API_KEY=1` opts back in. A sandboxed
+agent gets a private CLAUDE_CONFIG_DIR (`private_config_dir`), never ~/.claude.
 
 Sessions: `--session-id <uuid>` CREATES a session and errors if it already
 exists; `--resume <uuid>` continues it. A first send creates, every later send
@@ -42,10 +44,11 @@ import re
 import subprocess
 import threading
 import time
+from pathlib import Path
 from typing import Callable, Optional
 
 from .data_types import AgentRequest, AgentResult, UsageBreakdown
-from .utils import now_iso, operator_env, redact
+from .utils import now_iso, operator_env, redact, scrubbed_env
 
 CLAUDE_PATH = os.environ.get("CLAUDE_PATH", "claude")
 
@@ -120,13 +123,69 @@ def validate_tool(tool: str) -> str:
         f"`Read`, not `read`; there is no `ls` or `find`, use `Glob`)")
 
 
-def claude_env() -> dict[str, str]:
-    """The operator's environment, minus anything that would bypass the subscription."""
-    env = operator_env()
-    if os.environ.get("SSSF_ALLOW_API_KEY") != "1":
-        for key in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
-            env.pop(key, None)
+def claude_env(config_dir: str = "") -> dict[str, str]:
+    """The environment for an agent: no credentials, and no way off the subscription.
+
+    An agent with Bash can print its environment, so it gets the operator's
+    environment minus every credential-shaped variable (utils.scrubbed_env),
+    which also drops ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN. The one
+    credential kept is CLAUDE_CODE_OAUTH_TOKEN (`claude setup-token`), because
+    it IS the subscription login. `SSSF_ALLOW_API_KEY=1` hands over the full
+    environment instead, for API, Bedrock or Vertex billing.
+    """
+    if os.environ.get("SSSF_ALLOW_API_KEY") == "1":
+        env = operator_env()
+    else:
+        env = scrubbed_env()
+        if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
+            env["CLAUDE_CODE_OAUTH_TOKEN"] = os.environ["CLAUDE_CODE_OAUTH_TOKEN"]
+    if config_dir:
+        env["CLAUDE_CONFIG_DIR"] = config_dir
     return env
+
+
+def private_config_dir(path: Path) -> str:
+    """A CLAUDE_CONFIG_DIR for one run's agents, holding only the Claude login.
+
+    The operator's own config dir is never shown to an agent: its credentials
+    file can hold MCP connectors' OAuth tokens beside the Claude login, its
+    settings and hooks run in the operator's unboxed sessions, and its
+    projects/ holds every past transcript. This dir starts empty apart from
+    `claudeAiOauth`, copied from the operator's credentials, and keeps the
+    run's sessions so every send can resume.
+
+    The copy is refreshed whenever the operator's login is newer; a copy the
+    agent's claude refreshed itself is newer and is left alone. Nothing is
+    ever copied back. With CLAUDE_CODE_OAUTH_TOKEN set (or an API key
+    allowed) no file is written at all.
+    """
+    path.mkdir(parents=True, exist_ok=True)
+    path.chmod(0o700)
+    if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") or os.environ.get("SSSF_ALLOW_API_KEY") == "1":
+        return str(path)
+    source = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / ".credentials.json"
+    target = path / ".credentials.json"
+    login = _login(source)
+    if login and _expires(login) > _expires(_login(target)):
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump({"claudeAiOauth": login}, f)
+    return str(path)
+
+
+def _login(path: Path) -> dict:
+    try:
+        login = json.loads(path.read_text()).get("claudeAiOauth")
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return login if isinstance(login, dict) else {}
+
+
+def _expires(login: dict) -> int:
+    try:
+        return int(login.get("expiresAt") or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 # ── stream parsing ───────────────────────────────────────────────────────────
@@ -267,7 +326,7 @@ def _turn_context(usage: dict) -> int:
 
 def build_command(request: AgentRequest) -> list[str]:
     """The `claude` argv for one send. The prompt travels on stdin, not here."""
-    tools = request.tools or DEFAULT_TOOLS
+    tools = DEFAULT_TOOLS if request.tools is None else request.tools   # [] = no tools at all
     cmd = [
         *request.sandbox,                 # bwrap ... -- (empty when unsandboxed)
         CLAUDE_PATH, "-p",
@@ -279,7 +338,7 @@ def build_command(request: AgentRequest) -> list[str]:
           else ["--session-id", request.session_id]),
         "--append-system-prompt", request.system_prompt,
         "--tools", ",".join(tools),
-        "--allowedTools", ",".join(tools),
+        *(["--allowedTools", ",".join(tools)] if tools else []),
         "--permission-mode", "dontAsk",
         # "" (the default) loads no settings layer at all: no user hooks or
         # plugins, and no project hooks or permission rules from a worktree an
@@ -320,7 +379,7 @@ def run(request: AgentRequest, on_event: Optional[Callable[[dict], None]] = None
     with open(stderr_path, "a") as stderr_file:
         process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=stderr_file, text=True, bufsize=1,
-                                   cwd=request.cwd, env=claude_env())
+                                   cwd=request.cwd, env=claude_env(request.config_dir))
         if on_spawn:
             on_spawn(process.pid)
         # The prompt goes on stdin: an argv entry is capped near 128 KB on

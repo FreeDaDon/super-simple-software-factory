@@ -1,5 +1,6 @@
 """The claude adapter: stream folding, argv, env, watchdog, limits, redaction."""
 
+import json
 import sys
 import textwrap
 
@@ -175,3 +176,43 @@ def test_raw_output_is_redacted(tmp_path, monkeypatch):
     agent_cc.run(request(tmp_path))
     raw = (tmp_path / "raw.jsonl").read_text()
     assert "secretsecret" not in raw and "[REDACTED]" in raw
+
+
+def test_claude_env_carries_no_credentials_but_the_subscription_token(monkeypatch):
+    monkeypatch.delenv("SSSF_ALLOW_API_KEY", raising=False)
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_leak")
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "leak")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sub-token")
+    env = agent_cc.claude_env("/run/claude")
+    assert "GITHUB_TOKEN" not in env and "STRIPE_SECRET_KEY" not in env
+    assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "sub-token"
+    assert env["CLAUDE_CONFIG_DIR"] == "/run/claude"
+
+
+def test_private_config_dir_holds_only_the_claude_login(tmp_path, monkeypatch):
+    source = tmp_path / "operator"
+    source.mkdir()
+    creds = {"claudeAiOauth": {"accessToken": "a1", "expiresAt": 100},
+             "mcpOAuth": {"stripe": {"accessToken": "stripe-secret"}}}
+    (source / ".credentials.json").write_text(json.dumps(creds))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(source))
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    monkeypatch.delenv("SSSF_ALLOW_API_KEY", raising=False)
+    private = tmp_path / "run-claude"
+    agent_cc.private_config_dir(private)
+    copied = private / ".credentials.json"
+    assert json.loads(copied.read_text()) == {"claudeAiOauth": creds["claudeAiOauth"]}
+    assert copied.stat().st_mode & 0o777 == 0o600 and private.stat().st_mode & 0o777 == 0o700
+    # a copy the agent's claude refreshed (newer) is kept; a newer operator login wins
+    copied.write_text(json.dumps({"claudeAiOauth": {"accessToken": "a2", "expiresAt": 200}}))
+    agent_cc.private_config_dir(private)
+    assert json.loads(copied.read_text())["claudeAiOauth"]["accessToken"] == "a2"
+    creds["claudeAiOauth"] = {"accessToken": "a3", "expiresAt": 300}
+    (source / ".credentials.json").write_text(json.dumps(creds))
+    agent_cc.private_config_dir(private)
+    assert json.loads(copied.read_text())["claudeAiOauth"]["accessToken"] == "a3"
+
+
+def test_empty_tools_list_means_no_tools(tmp_path):
+    cmd = agent_cc.build_command(request(tmp_path).model_copy(update={"tools": []}))
+    assert cmd[cmd.index("--tools") + 1] == "" and "--allowedTools" not in cmd

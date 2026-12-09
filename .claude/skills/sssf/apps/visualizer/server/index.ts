@@ -14,7 +14,7 @@
  * and results, which can hold secrets an agent read. SSSF_VIZ_HOST=0.0.0.0
  * exposes it on purpose — put your own auth (SSH tunnel, VPN, proxy) in front.
  */
-import { existsSync, statSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { SssfDb, resolveDbPath } from "./db.ts";
 import type { AgentPrompts, ApiError, HealthResponse } from "../shared/types.ts";
@@ -47,11 +47,23 @@ function notFound(message: string): Response {
   return json({ error: message } satisfies ApiError, 404);
 }
 
+/**
+ * A loopback server must also refuse a request that names some other host.
+ * Otherwise a web page can rebind its own domain to 127.0.0.1 and read this
+ * API from the operator's browser (DNS rebinding).
+ */
+function foreignHost(req: Request): boolean {
+  if (!LOOPBACK.test(HOST)) return false;
+  const host = (req.headers.get("host") ?? "").replace(/:\d+$/, "").replace(/^\[(.*)\]$/, "$1");
+  return !LOOPBACK.test(host);
+}
+
 /** Guard every handler so a malformed query can't take the server down mid-run. */
 function safely(
   handler: (req: Request) => Response | Promise<Response>,
 ): (req: Request) => Promise<Response> {
   return async (req) => {
+    if (foreignHost(req)) return json({ error: "forbidden host" } satisfies ApiError, 403);
     try {
       return await handler(req);
     } catch (error) {
@@ -72,10 +84,9 @@ function isSafeSegment(value: string): boolean {
   return SAFE_SEGMENT.test(value) && value !== "." && value !== "..";
 }
 
+/** Bun has already percent-decoded route params; decoding again breaks on "%". */
 function param(req: Request, key: string): string {
-  return decodeURIComponent(
-    (req as Request & { params: Record<string, string> }).params[key] ?? "",
-  );
+  return (req as Request & { params: Record<string, string> }).params[key] ?? "";
 }
 
 function intQuery(req: Request, key: string, fallback: number): number {
@@ -145,6 +156,12 @@ const server = Bun.serve({
         if (!isSafeSegment(adwId)) {
           return json({ error: "invalid adw_id" } satisfies ApiError, 400);
         }
+        // JSON only: a cross-site form or text/plain POST is a "simple request"
+        // the browser sends without asking; application/json needs a preflight
+        // this server never grants.
+        if (!(req.headers.get("content-type") ?? "").startsWith("application/json")) {
+          return json({ error: "content-type must be application/json" } satisfies ApiError, 415);
+        }
         const body = (await req.json().catch(() => ({}))) as { archived?: unknown };
         const archived = body.archived === undefined ? true : Boolean(body.archived);
         return db.setArchived(adwId, archived)
@@ -187,9 +204,15 @@ const server = Bun.serve({
 
       // A prompt file is absent whenever the agent never ran in this session —
       // a normal state, so it reads as null rather than an error.
+      // Resolved before reading: a symlink in a session dir must not turn this
+      // route into a reader for any file the server can open.
+      const root = realpathSync(db.sessionsDir);
       const read = async (name: string): Promise<string | null> => {
-        const file = Bun.file(join(dir, `${name}.md`));
-        return (await file.exists()) ? await file.text() : null;
+        const path = join(dir, `${name}.md`);
+        if (!existsSync(path)) return null;
+        const real = realpathSync(path);
+        if (!real.startsWith(root + sep)) return null;
+        return await Bun.file(real).text();
       };
       return json({
         system: await read("system"),
@@ -199,6 +222,7 @@ const server = Bun.serve({
   },
 
   fetch(req) {
+    if (foreignHost(req)) return new Response("forbidden host", { status: 403 });
     const { pathname } = new URL(req.url);
     if (pathname.startsWith("/api/")) return notFound(`no route ${pathname}`);
     return serveStatic(req);

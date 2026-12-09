@@ -134,6 +134,7 @@ def execute(run, phase: Phase, call: AgentCall) -> EnvelopeBase:
 
     def send_once(prompt_text: str) -> AgentResult:
         nonlocal created
+        box = run.box(readable=mcp_configs, writable=[run.claude_dir])
         request = AgentRequest(
             prompt=prompt_text,
             system_prompt=system_text,
@@ -147,7 +148,8 @@ def execute(run, phase: Phase, call: AgentCall) -> EnvelopeBase:
             mcp_configs=mcp_configs,
             setting_sources=defaults.setting_sources,
             cwd=str(run.repo_root),
-            sandbox=run.box(readable=mcp_configs),
+            sandbox=box,
+            config_dir=agent_cc.private_config_dir(run.claude_dir) if box else "",
             max_budget_usd=run.remaining_budget(),
             idle_timeout_seconds=defaults.agent_idle_timeout_seconds,
             max_seconds=defaults.agent_max_seconds,

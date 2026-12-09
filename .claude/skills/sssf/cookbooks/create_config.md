@@ -25,10 +25,11 @@ defaults:
   setting_sources: ""              # no settings layers; the repo's CLAUDE.md is still injected (from the run's baseline commit)
   protected_files: [adws/adw_modules/, adws/adw_sssf_config/, "adws/adw_*.py", adws/conftest.py,
                     .claude/, .github/, .env, "**/.env", .env.*, "**/.env.*"]
-  grader_files: ["**/test_*.py", "**/tests/**", "**/package.json", ...]   # existing ones locked unless the plan declares them
+  grader_files: ["**/test_*.py", "**/tests/**", ...]             # existing tests locked unless the plan declares them
+  grader_config: ["**/conftest.py", "**/package.json", ...]      # test config, existing or new, locked unless declared
   data_dir: adws/adw_data          # runtime home: {data_dir}/sessions/{adw_id}/{agent_name}/
   worktree_dir: ../.sssf-worktrees # one git worktree per run, on branch sssf/<adw_id>
-  sandbox: {enabled: true, home_readonly: [.local, ...], home_writable: [.claude, .claude.json, .cache, .npm]}
+  sandbox: {enabled: true, home_readonly: [.local, ...], home_writable: []}
   agent_idle_timeout_seconds: 900  # watchdog: kill a silent claude process
   agent_max_seconds: 3600          # watchdog: kill a claude process that runs this long
   max_run_cost_usd: 25             # list-price-equivalent cap for one run
@@ -36,7 +37,6 @@ defaults:
 
 observability:
   db: adws/adw_data/sssf.db        # tracer writes here; the UI polls it
-  poll_ms: 500                     # visualizer live-poll cadence
 
 agents:
   - name: planner                  # ADW scripts name agents, never models

@@ -59,6 +59,9 @@ class Run:
         self.home_root = Path(ws.home_root)        # the operator's checkout
         self.session_dir = ensure_dir(Path(cfg.defaults.data_dir) / "sessions" / adw_id)
         self.context_handoff_dir = ensure_dir(self.session_dir / "context_handoff")
+        # The run's own CLAUDE_CONFIG_DIR for sandboxed agents (see sandbox.py).
+        # Under runs/, beside the pinned state, outside what an agent can see.
+        self.claude_dir = Path(cfg.defaults.data_dir) / "runs" / f"{adw_id}-claude"
         self._agent_map_path = self.session_dir / "agent_map.json"
         self.agent_map: dict = (json.loads(self._agent_map_path.read_text())
                                 if self._agent_map_path.exists() else {})
@@ -107,12 +110,22 @@ class Run:
         return sha
 
     # ── isolation ───────────────────────────────────────────────────────────
-    def box(self, readable: list[str] = ()) -> list[str]:
-        """The sandbox argv prefix for anything that runs agent-influenced code."""
+    def box(self, readable: list[str] = (), writable: list[Path] = ()) -> list[str]:
+        """The sandbox argv prefix for anything that runs agent-influenced code.
+
+        Of the session dir only context_handoff/ is writable inside. The rest
+        (prompts, raw output, envelopes, agent_map, events.jsonl) is written by
+        the harness outside the box, and an agent able to plant a symlink there
+        could aim those writes anywhere. A run that is not isolated works in
+        the checkout itself, so its data_dir is put back read-only.
+        """
+        data_dir = Path(self.cfg.defaults.data_dir)
+        shield = [data_dir] if sandbox._under(data_dir, self.repo_root) else []
         return sandbox.prefix(self.cfg.defaults.sandbox, workdir=self.repo_root,
                               home_root=self.home_root,
-                              writable=[self.session_dir.resolve()],
-                              readable=[Path(p) for p in readable])
+                              writable=[self.context_handoff_dir.resolve(),
+                                        *(Path(p).resolve() for p in writable)],
+                              readable=[*shield, *(Path(p) for p in readable)])
 
     # ── the phase primitive ─────────────────────────────────────────────────
     @contextmanager

@@ -7,10 +7,6 @@
 
 const MODEL_ICONS: [needles: string[], icon: string][] = [
   [['claude', 'fable', 'opus', 'sonnet', 'haiku'], '/models/claude.png'],
-  [['gemini'], '/models/gemini.png'],
-  [['kimi', 'moonshot'], '/models/kimi.png'],
-  [['gpt', 'openai', 'codex', 'o3', 'o4'], '/models/openai.png'],
-  [['glm', 'zai', 'z.ai'], '/models/zai.png'],
 ]
 
 export function modelIcon(model: string | null | undefined): string | null {

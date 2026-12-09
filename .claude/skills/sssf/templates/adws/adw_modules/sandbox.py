@@ -8,9 +8,16 @@ commands that execute the tests it wrote. Both run inside the same box:
     (`defaults.sandbox.home_readonly` / `home_writable`), so ~/.ssh, ~/.aws,
     other projects and their .env files do not exist inside,
   * the operator's checkout is hidden the same way; only the run's worktree
-    (rw), the repo's .git (ro) and the run's session dir (rw) are visible,
-  * /tmp is private, the PID namespace is private, and the box dies with
-    its parent.
+    (rw), the repo's .git and the worktree's .git pointer (ro), the run's
+    context_handoff/ (rw) and its private Claude config dir (rw) are visible,
+  * /tmp is private, the PID namespace is private, there is no controlling
+    terminal, and the box dies with its parent.
+
+Agents never see ~/.claude. It holds every past session transcript, the
+operator's settings and hooks (which their own unboxed sessions run), and a
+credentials file that can carry MCP connectors' OAuth tokens beside the Claude
+login. Each run gets its own config dir instead (agent_cc.private_config_dir), holding only
+the Claude login.
 
 Network stays on: claude needs the API, and test suites often fetch packages.
 Agents run as root on many VPSes, so a read-only root filesystem is what stops
@@ -84,16 +91,25 @@ def prefix(cfg: SandboxConfig, *, workdir: Path, home_root: Path,
     # back the pieces the run needs. Mount order matters: later binds win.
     if not _under(home_root, home):
         argv += ["--tmpfs", str(home_root)]
-    git_dir = home_root / ".git"
-    if git_dir.exists():
-        argv += ["--ro-bind", str(git_dir), str(git_dir)]
+    Path(workdir).mkdir(parents=True, exist_ok=True)
+    argv += ["--bind", str(workdir), str(workdir)]
     for path in readable:
         if Path(path).exists():
             argv += ["--ro-bind", str(path), str(path)]
-    for path in [workdir, *writable]:
+    for path in writable:
         Path(path).mkdir(parents=True, exist_ok=True)
         argv += ["--bind", str(path), str(path)]
-    argv += ["--unshare-pid", "--die-with-parent", "--chdir", str(workdir), "--"]
+    # Git metadata goes on last, read-only, over the writable binds. The harness
+    # runs git on the host after every agent call, so whoever can write a git
+    # config, or the worktree's `.git` file that says where that config lives,
+    # can make the harness run a `core.fsmonitor` command outside this box.
+    for git_path in (home_root / ".git", workdir / ".git"):
+        if git_path.exists():
+            argv += ["--ro-bind", str(git_path), str(git_path)]
+    # --new-session: no controlling terminal, so nothing inside can push
+    # keystrokes into the operator's shell (TIOCSTI).
+    argv += ["--unshare-pid", "--die-with-parent", "--new-session",
+             "--chdir", str(workdir), "--"]
     return argv
 
 

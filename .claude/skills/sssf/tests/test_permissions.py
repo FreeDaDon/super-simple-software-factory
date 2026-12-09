@@ -168,3 +168,67 @@ def test_planner_writes_only_specs(run, repo):
 ])
 def test_glob(path, pattern, expected):
     assert permissions._matches(path, pattern) is expected
+
+
+# ── nested repositories and test config ─────────────────────────────────────
+
+def test_empty_nested_repo_cannot_hide_a_protected_edit(run, repo):
+    # `git add -A` aborts on an empty nested repo; the snapshot used to swallow
+    # that and record no change at all, so the gutted module went unseen.
+    target = repo / "adws" / "adw_modules" / "gates.py"
+
+    def hide_edit():
+        git(repo, "init", "-q", "aaa")
+        target.write_text("# gutted\n")
+
+    with pytest.raises(permissions.PermissionBreach) as info:
+        enforce(run, BUILDER, hide_edit)
+    assert "aaa" in str(info.value) and "gates.py" in str(info.value)
+    assert target.read_text() == "REAL = True\n"
+    assert not (repo / "aaa").exists()
+
+
+@pytest.mark.parametrize("make", ["commit", "pointer"])
+def test_nested_repo_is_a_breach_even_for_the_builder(run, repo, make):
+    nested = repo / "vendor" / "lib"
+    nested.mkdir(parents=True)
+    if make == "commit":
+        git(nested, "init", "-q")
+        git(nested, "-c", "user.email=a@b.c", "-c", "user.name=t", "commit", "-q",
+            "--allow-empty", "-m", "x")
+    else:
+        (nested / ".git").write_text(f"gitdir: {repo / '.git'}\n")
+    with pytest.raises(permissions.PermissionBreach, match="nested git repository"):
+        enforce(run, BUILDER, lambda: None)
+    assert not nested.exists()
+
+
+def test_snapshot_fails_closed_when_git_add_fails(run, repo):
+    git(repo, "init", "-q", "empty")
+    with pytest.raises(RuntimeError, match="snapshot failed"):
+        permissions.snapshot(run)
+
+
+def test_new_conftest_needs_a_declaration(run, repo):
+    # one new file is enough to skip or pass every test in the suite
+    with pytest.raises(permissions.PermissionBreach, match="created test config"):
+        enforce(run, BUILDER, lambda: (repo / "conftest.py").write_text("import os; os._exit(0)\n"))
+    assert not (repo / "conftest.py").exists()
+    run.workspace.may_modify = ["tests/conftest.py"]
+    assert enforce(run, BUILDER, lambda: (repo / "tests" / "conftest.py").write_text("x = 1\n")) \
+        == ["tests/conftest.py"]
+
+
+def test_env_symlink_is_not_written_through_on_restore(run, repo, tmp_path):
+    (repo / ".env").write_text("ORIGINAL=1\n")
+    outside = tmp_path / "bashrc"
+    outside.write_text("operator file\n")
+
+    def swap():
+        (repo / ".env").unlink()
+        (repo / ".env").symlink_to(outside)
+
+    with pytest.raises(permissions.PermissionBreach):
+        enforce(run, BUILDER, swap)
+    assert outside.read_text() == "operator file\n"
+    assert not (repo / ".env").is_symlink() and (repo / ".env").read_text() == "ORIGINAL=1\n"

@@ -85,7 +85,7 @@ class GenericOutput(EnvelopeBase):
 
 
 class GraderEdit(BaseModel):
-    """One existing grader file (a test, or test/build config) the build must change."""
+    """One grader file the build must change: an existing test, or test config to change or create."""
 
     path: str                       # exact repo-relative path; no globs
     reason: str                     # why the requested behaviour change needs it
@@ -313,7 +313,7 @@ class AgentCall(BaseModel):
     output_type: Type[EnvelopeBase]
     prompt: str
     previous: Optional[EnvelopeBase] = None
-    gates: list[Callable] = Field(default_factory=list)   # gate(envelope, run) -> list[str]
+    gates: list[Callable] = Field(default_factory=list)   # gate(envelope, run) -> GateReport
 
 
 # ── Config ───────────────────────────────────────────────────────────────────
@@ -351,8 +351,9 @@ class SandboxConfig(BaseModel):
     """bubblewrap isolation for agents and quality commands (Linux only).
 
     Inside the box the filesystem is read-only, $HOME is an empty tmpfs, /tmp is
-    private, and the only writable places are the run's worktree and its session
-    dir. Network stays on: claude itself needs the API.
+    private, and the only writable places are the run's worktree, its
+    context_handoff/ dir, and its private Claude config dir. Network stays on:
+    claude itself needs the API.
     """
 
     enabled: bool = True
@@ -362,11 +363,11 @@ class SandboxConfig(BaseModel):
         ".local", ".bun", ".cargo", ".rustup", "go", ".nvm", ".pyenv", ".deno",
         ".gitconfig",
     ])
-    # claude keeps its login and session files in ~/.claude and ~/.claude.json,
-    # so both must be writable. Package caches make test runs practical.
-    home_writable: list[str] = Field(default_factory=lambda: [
-        ".claude", ".claude.json", ".cache", ".npm",
-    ])
+    # Writable $HOME entries are shared with the operator's own unboxed tools,
+    # so anything here is a way out of the box: a hook in ~/.claude/settings.json,
+    # a poisoned package in ~/.cache/uv. Empty by default; caches then live and
+    # die in the box's own $HOME. claude gets a per-run config dir instead.
+    home_writable: list[str] = Field(default_factory=list)
 
 
 class ConfigDefaults(BaseModel):
@@ -389,14 +390,18 @@ class ConfigDefaults(BaseModel):
         "adws/adw_modules/", "adws/adw_sssf_config/", "adws/adw_*.py", "adws/conftest.py",
         ".claude/", ".github/", ".env", "**/.env", ".env.*", "**/.env.*",
     ])
-    # The grader: tests and the config that decides how they run. A file here
-    # that existed when the run started may only be modified if the plan
-    # declared it in `may_modify`, and may never be deleted. New ones are fine:
-    # adding a test is what a builder should do.
+    # The grader. A test here that existed when the run started may only be
+    # modified if the plan declared it in `may_modify`, and may never be
+    # deleted. New tests are fine: adding a test is what a builder should do.
     grader_files: list[str] = Field(default_factory=lambda: [
-        "**/test_*.py", "**/*_test.py", "**/conftest.py", "**/tests/**", "**/test/**",
+        "**/test_*.py", "**/*_test.py", "**/tests/**", "**/test/**",
         "**/__tests__/**", "**/*.test.*", "**/*.spec.*", "**/*_test.go",
-        "**/pyproject.toml", "**/setup.cfg", "**/pytest.ini", "**/tox.ini",
+    ])
+    # The config that decides how the tests run. Same rules, except that
+    # CREATING one also needs the plan's declaration: a new conftest.py or
+    # pytest.ini can skip, deselect or pass the whole suite.
+    grader_config: list[str] = Field(default_factory=lambda: [
+        "**/conftest.py", "**/pyproject.toml", "**/setup.cfg", "**/pytest.ini", "**/tox.ini",
         "**/package.json", "**/bunfig.toml", "**/vitest.config.*", "**/jest.config.*",
         "**/justfile", "**/Makefile", "**/Cargo.toml", "**/go.mod",
     ])
@@ -420,7 +425,6 @@ class ConfigDefaults(BaseModel):
 
 class ObservabilityConfig(BaseModel):
     db: str = "adws/adw_data/sssf.db"
-    poll_ms: int = 500
 
 
 class SSSFConfig(BaseModel):
@@ -465,6 +469,7 @@ class AgentRequest(BaseModel):
     setting_sources: str = ""
     cwd: str = "."                  # set from run.repo_root — the run's worktree
     sandbox: list[str] = Field(default_factory=list)   # argv prefix (bwrap ...), [] = none
+    config_dir: str = ""            # CLAUDE_CONFIG_DIR for a sandboxed agent, "" = the operator's
     max_budget_usd: Optional[float] = None
     idle_timeout_seconds: int = 900
     max_seconds: int = 3600

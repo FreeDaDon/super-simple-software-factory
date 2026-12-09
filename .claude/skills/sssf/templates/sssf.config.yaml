@@ -42,19 +42,22 @@ defaults:
     - "**/.env"
     - .env.*
     - "**/.env.*"
-  # The grader: tests and the config that decides how they run. A file matching these that
-  # existed when the run started may be modified only if the plan listed it in `may_modify`
-  # (declared before any code is written), and may never be deleted. New tests are always fine.
+  # The grader: tests. A file matching these that existed when the run started may be modified
+  # only if the plan listed it in `may_modify` (declared before any code is written), and may never
+  # be deleted. New tests are always fine.
   grader_files:
     - "**/test_*.py"
     - "**/*_test.py"
-    - "**/conftest.py"
     - "**/tests/**"
     - "**/test/**"
     - "**/__tests__/**"
     - "**/*.test.*"
     - "**/*.spec.*"
     - "**/*_test.go"
+  # The config that decides how tests run. Same rules, and CREATING one needs the plan's declaration
+  # too: a new conftest.py or pytest.ini can skip or pass the whole suite.
+  grader_config:
+    - "**/conftest.py"
     - "**/pyproject.toml"
     - "**/setup.cfg"
     - "**/pytest.ini"
@@ -74,11 +77,14 @@ defaults:
   worktree_dir: ../.sssf-worktrees
   # bubblewrap box around every agent and every quality command (Linux; warns and runs without
   # it elsewhere). Read-only filesystem, empty $HOME except the entries below, private /tmp.
-  # Only the run's worktree and session dir are writable. Network stays on.
+  # Writable: the run's worktree, its context_handoff/, and a private Claude config dir holding
+  # only your Claude login (agents never see ~/.claude). Network stays on.
   sandbox:
     enabled: true
     home_readonly: [.local, .bun, .cargo, .rustup, go, .nvm, .pyenv, .deno, .gitconfig]
-    home_writable: [.claude, .claude.json, .cache, .npm]   # claude's login + session files
+    # Shared with your own unboxed tools, so each entry is a way out of the box (a poisoned
+    # ~/.cache/uv package runs the next time you `uv run`). Empty: caches live and die in the box.
+    home_writable: []
   # Limits. A claude process with no output for agent_idle_timeout_seconds, or running longer than
   # agent_max_seconds, is killed and its phase fails. max_run_cost_usd caps a whole run in
   # list-price-equivalent dollars (on a subscription it measures usage; nothing is charged): it is
@@ -92,7 +98,6 @@ defaults:
 
 observability:
   db: adws/adw_data/sssf.db        # tracer writes here directly; the UI polls it
-  poll_ms: 500                     # visualizer live-poll cadence
 
 # Model choice is a subscription-limit decision as much as a quality one: Opus drains the five-hour
 # window several times faster than Sonnet, Haiku barely registers. The starter roster spends Opus

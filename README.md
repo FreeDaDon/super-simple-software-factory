@@ -156,10 +156,12 @@ defaults:
     - .claude/
     - .github/
     - .env
-  grader_files:                    # existing tests + test config: locked unless the plan declares them
+  grader_files:                    # existing tests: locked unless the plan declares them
     - "**/tests/**"
-    - "**/test_*.py"
-    - "**/package.json"            # ...and the rest of the list in the stamped config
+    - "**/test_*.py"               # ...and the rest of the list in the stamped config
+  grader_config:                   # test config, existing OR new: locked unless the plan declares it
+    - "**/conftest.py"
+    - "**/package.json"
   data_dir: adws/adw_data
   sandbox: {enabled: true}         # bubblewrap around every agent and every test run
   max_run_cost_usd: 25             # per-run ceiling, list-price equivalent
@@ -274,7 +276,7 @@ That one cursor query is the entire transport. Live view and full history are th
 
 Files stay the raw record (`raw_output.jsonl`, `envelope.json`, `agent_map.json`). The db is the queryable mirror. Losing it loses nothing you cannot rebuild.
 
-The skill ships a read-only UI for this db at `.claude/skills/sssf/apps/visualizer/`: Vue and Vite served by Bun on port 4600, with sessions, a trace waterfall, and per-phase tool-call detail. It binds **127.0.0.1** only. It has no authentication, so exposing it is a deliberate act: `SSSF_VIZ_HOST=0.0.0.0` (it warns on stderr), behind your own auth.
+The skill ships a UI for this db at `.claude/skills/sssf/apps/visualizer/`: a Bun API on port 4600 and a Vue UI on 4601 (Vite in dev; served by the API itself once built), with sessions, a trace waterfall, and per-phase tool-call detail. Its one write is an "archive" flag for review triage. It binds **127.0.0.1** only, and refuses requests addressed to any non-loopback host name, so a web page cannot reach it through DNS rebinding. It has no authentication, so exposing it is a deliberate act: `SSSF_VIZ_HOST=0.0.0.0` (it warns on stderr), behind your own auth.
 
 ```bash
 cd .claude/skills/sssf/apps/visualizer && bun install
@@ -362,9 +364,9 @@ Every run is boxed in four layers. Each one closes a hole the others leave open.
 | Layer | What it does | What it stops |
 |---|---|---|
 | **A worktree per run** | Each run works in `../.sssf-worktrees/<repo>-<adw_id>` on branch `sssf/<adw_id>`, cut from your HEAD. The ADW `chdir`s into it; the trace and session files stay in your checkout | Agents committing your uncommitted work, reverting it, or touching `main`. Two concurrent runs sharing a `git status`. Every run leaves its branch and prints the `review` / `merge` / `discard` commands; nothing merges without you |
-| **A bubblewrap sandbox** | Every agent and every quality command runs with the filesystem read-only, `$HOME` replaced by an empty tmpfs (only `defaults.sandbox.home_readonly` / `home_writable` mapped back, e.g. `~/.local`, `~/.claude`), your checkout hidden, private `/tmp`. Writable: the worktree and the run's session dir. Network stays on | `cat ~/.ssh/id_rsa`, reading other projects' `.env`, writing to `/etc`, `rm -rf ~`. Agents often run as root on a VPS, so this matters |
-| **Permission enforcement after every call** | Byte-exact before/after snapshots (git trees, plus gitignored `.env*` files). HEAD is pinned: an agent commit is undone and fails the phase. Out-of-scope changes are restored exactly | Edits to `protected_files` (the factory itself, `.claude/`, `.github/`, `.env`), writes outside an agent's `writes`, hidden commits |
-| **The grader lock** | A test or test-config file (`grader_files`) that existed at the run's baseline may be modified only if the **plan declared it** in `may_modify` before any code existed, and may never be deleted. New tests are always allowed | A builder turning a red suite green by weakening or deleting the test |
+| **A bubblewrap sandbox** | Every agent and every quality command runs with the filesystem read-only, `$HOME` replaced by an empty tmpfs (only the toolchains in `defaults.sandbox.home_readonly` mapped back, read-only), your checkout hidden, private `/tmp`, no controlling terminal. Writable: the worktree, the run's `context_handoff/`, and a per-run Claude config dir holding only your Claude login. Git metadata (your `.git`, the worktree's `.git` pointer) is read-only. Agents get your environment minus every credential-looking variable | `cat ~/.ssh/id_rsa`, reading other projects' `.env`, writing to `/etc`, `rm -rf ~`. Reading `~/.claude` (your transcripts, and MCP connectors' OAuth tokens kept beside the login) or planting a hook in it. Pointing the worktree at a git config whose `core.fsmonitor` the harness would run on the host. Agents often run as root on a VPS, so this matters |
+| **Permission enforcement after every call** | Byte-exact before/after snapshots (git trees, plus gitignored `.env*` files); a snapshot that cannot be taken fails the phase. HEAD is pinned: an agent commit is undone and fails the phase. Nested git repositories are deleted before the harness runs git. Out-of-scope changes are restored exactly, never through a symlink | Edits to `protected_files` (the factory itself, `.claude/`, `.github/`, `.env`), writes outside an agent's `writes`, hidden commits, a `git init` that would blind the snapshot |
+| **The grader lock** | A test (`grader_files`) that existed at the run's baseline may be modified only if the **plan declared it** in `may_modify` before any code existed, and may never be deleted. Test config (`grader_config`: `conftest.py`, `pytest.ini`, `package.json`, ...) follows the same rule and also needs the declaration to be **created**. New tests are always allowed | A builder turning a red suite green by weakening or deleting the test, or by adding a `conftest.py` that skips it |
 
 And three limits on spend and time: a watchdog kills a `claude` process that is silent for `agent_idle_timeout_seconds` (15 min) or runs past `agent_max_seconds` (1 h); `max_run_cost_usd` caps a run (passed to every call as `--max-budget-usd`, which the CLI enforces between turns, and checked between calls); quality commands run with every credential-looking environment variable removed.
 
@@ -385,7 +387,8 @@ Honest edges, because knowing them is cheaper than discovering them.
 | The run budget is spent | `max_run_cost_usd` (list-price equivalent) stops the next call, or the CLI stops the current one between turns | Raise it in the config if the work justifies it |
 | A coding agent hangs | The watchdog kills it after `agent_idle_timeout_seconds` without output and the phase fails with the reason | `just kill <adw_id>` if you want it gone sooner |
 | No bubblewrap (macOS, or not installed) | Agents and tests run unsandboxed; a warning says so on every run. Post-hoc permission checks and the worktree still apply | `apt install bubblewrap` on Linux; set `sandbox.enabled: false` to acknowledge |
-| Inside the sandbox | Network is on; `~/.claude` (your Claude login) and `~/.cache` are reachable because `claude` needs them; the filesystem outside `$HOME` is readable (read-only) | Keep secrets under `$HOME`, which the box hides, rather than in paths like `/opt/app/.env`. For a hard boundary, run the factory as a dedicated non-root user with its own `claude auth login` |
+| Inside the sandbox | Network is on. The agent holds your Claude login (a copy in the run's config dir, or `CLAUDE_CODE_OAUTH_TOKEN`), so a hijacked agent could send it off the box. The filesystem outside `$HOME` is readable (read-only). Package caches start empty in every box, so test runs download dependencies again | Keep secrets under `$HOME`, which the box hides, rather than in paths like `/opt/app/.env`. For unattended runs, `claude setup-token` and `CLAUDE_CODE_OAUTH_TOKEN` keep the agents off your login file entirely. Add `.cache` to `home_writable` only if you accept that an agent could poison a package your own tools later load. For a hard boundary, run the factory as a dedicated non-root user |
+| A build fakes a green suite | The grader lock stops edits to existing tests and to test config, but the suite still runs code the builder wrote: a module can `os._exit(0)` on import, and writes to gitignored paths (`.venv/`, `node_modules/`) are not tracked | The reviewer reads the diff against the plan; read the branch yourself before you merge |
 | `Bash(...)` permission rules | `dontAsk` denies writes outside a rule like `Bash(git status:*)`, but Claude Code still auto-allows read-only commands such as `echo` | Treat rules as narrowing, not as a sandbox. The sandbox is the boundary |
 | The synced triad drifts | Type, `## Report` example, and `output_type=` disagree, so every call burns correction rounds | Grep the type name and fix all three in one edit |
 | Gates pass, output is bad | Gates check what a predicate can check, not plan quality or code taste | Run the `reviewer`, or read it yourself |
@@ -430,7 +433,7 @@ cd .claude/skills/sssf
 uv run --with pytest --with pydantic --with pyyaml --with python-dotenv --with rich pytest tests -q
 ```
 
-They cover the adapter (stream folding, watchdog, budget and rate-limit errors, redaction), permission enforcement (forced breaches, agent commits, `.env`, the grader lock), the execute path (gate corrections, rate-limit resume, session recovery), whole ADWs as subprocesses (worktree isolation, concurrent runs, the fix loop ending on a test, review skipped on red), and the sandbox (with real bubblewrap when present). CI runs them plus the visualizer's typecheck and lint (`.github/workflows/ci.yml`).
+They cover the adapter (stream folding, watchdog, budget and rate-limit errors, redaction, the agent environment and its private Claude config dir), permission enforcement (forced breaches, agent commits, `.env`, nested repositories, the grader lock), the execute path (gate corrections, rate-limit resume, session recovery), whole ADWs as subprocesses (worktree isolation, concurrent runs, the fix loop ending on a test, review skipped on red), and the sandbox (with real bubblewrap when present). CI runs them plus the visualizer's typecheck and lint (`.github/workflows/ci.yml`).
 
 ---
 
